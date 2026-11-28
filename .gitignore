@@ -1,0 +1,11 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+*.mov
+*.mp4
+*.m4v
+*.dmg
+*.zip
+/Resources/AppIcon.iconset/
+/Resources/AppIcon.icns
