@@ -27,6 +27,17 @@
 - **命令列工具（`skyloop`）**：
   - `skyloop convert`、`inspect`、`list`、`install`、`restore`、`restart`
 
+## 直接下載安裝
+
+到 [**GitHub Releases**](https://github.com/Liquan-coder/SkyLoop/releases/latest) 下載最新版的 **`SkyLoop-v*.dmg`**：
+
+1. 打開 `.dmg` 映像檔，把 **SkyLoop.app** 拖進 **「應用程式（Applications）」** 資料夾。
+2. 因為本開源工具使用本機簽章（未使用付費 Apple Developer ID 公證），第一次開啟若跳出「無法驗證開發者／已損毀」，請在終端機執行一次：
+   ```bash
+   xattr -cr /Applications/SkyLoop.app
+   ```
+3. 之後即可直接雙擊開啟使用，套用完成就可以關掉 App！
+
 ## 從原始碼建置
 
 只需要安裝 Xcode Command Line Tools（`xcode-select --install`）：

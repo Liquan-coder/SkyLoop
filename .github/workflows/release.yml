@@ -1,0 +1,64 @@
+name: Build & Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Unit Tests
+        run: swift test
+
+      - name: Build Universal SkyLoop.app (Apple Silicon + Intel)
+        run: |
+          chmod +x scripts/build-app.sh scripts/package-dmg.sh
+          ./scripts/build-app.sh --universal
+
+      - name: Package DMG & ZIP
+        env:
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          ./scripts/package-dmg.sh "$VERSION"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/SkyLoop-*.dmg
+            dist/SkyLoop-*.zip
+            dist/SHA256SUMS.txt
+          body: |
+            ## SkyLoop ${{ github.ref_name }}
+
+            Native macOS live wallpaper & lock-screen video converter (Universal Binary: Apple Silicon + Intel).
+
+            ### Download & Install
+            1. Download **`SkyLoop-${{ github.ref_name }}.dmg`** below.
+            2. Open the `.dmg` and drag **SkyLoop.app** into **Applications**.
+            3. Because this open-source app is ad-hoc signed (without a paid Apple Developer ID), macOS Gatekeeper may warn on first launch. Run once in Terminal:
+               ```bash
+               xattr -cr /Applications/SkyLoop.app
+               ```
+               Then open **SkyLoop** normally.
+
+            ### Highlights
+            - Hardware-accelerated HEVC Main 10 encoding with temporal sub-layers (`tscl` / `tsas` / `csgm`) so macOS lock screens play smoothly without turning black.
+            - Automatic `SourceURL` extended attribute tagging so macOS 26/27 won't overwrite your custom video with official downloads.
+            - Visual official aerial slot browser (offline thumbnails & bilingual English / 繁體中文 UI), automatic backup & one-click restore.
+            - Bundled `skyloop` CLI inside `SkyLoop.app/Contents/Helpers/skyloop`.

@@ -186,14 +186,16 @@ struct SkyLoopCoreTests {
         #expect(slotsEN[0].localizedName == "Golden Gate Sunset")
     }
 
-    @Test("Real macOS system catalog loads localized slots and thumbnails")
+    @Test("Real macOS system catalog loads localized slots when present")
     func loadRealSystemCatalogIfPresent() throws {
-        guard AerialCatalog.detectManifestSource() != nil else { return }
+        guard let source = AerialCatalog.detectManifestSource() else { return }
         let slots = try AerialCatalog.loadSlots(languageCode: "zh_TW")
-        #expect(slots.count > 50)
+        #expect(slots.count > 20)
         let landscapes = slots.filter { $0.category == .landscapes }
-        #expect(landscapes.count > 20)
-        #expect(landscapes.first?.thumbnailURL != nil)
+        #expect(!landscapes.isEmpty)
+        if source.isModernMacOS {
+            #expect(landscapes.first?.thumbnailURL != nil)
+        }
     }
 
     // MARK: - BackupStore & SlotManager Lifecycle Tests

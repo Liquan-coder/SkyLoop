@@ -38,6 +38,17 @@ Once applied, **you can quit SkyLoop completely** — macOS plays your wallpaper
   - `skyloop restore` — Restore a slot back to the official Apple aerial
   - `skyloop restart` — Restart `WallpaperAerialsExtension` and `WallpaperAgent`
 
+## Download & Install
+
+Download the latest ready-to-use **`SkyLoop.dmg`** from [**GitHub Releases**](https://github.com/Liquan-coder/SkyLoop/releases/latest):
+
+1. Open `SkyLoop-v*.dmg` and drag **SkyLoop.app** into **Applications**.
+2. Since SkyLoop is an independent open-source app signed ad-hoc (not notarized with a paid Apple Developer ID), macOS Gatekeeper may block the first launch. Clear the quarantine flag once in Terminal:
+   ```bash
+   xattr -cr /Applications/SkyLoop.app
+   ```
+3. Launch **SkyLoop** — drop a video, pick an official aerial slot, apply, and quit the app!
+
 ## Requirements
 
 - macOS 14.0 (Sonoma) or later (Apple Silicon or Intel with HEVC hardware encoder)
