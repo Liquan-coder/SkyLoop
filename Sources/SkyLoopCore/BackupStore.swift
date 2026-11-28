@@ -41,7 +41,9 @@ public final class BackupStore: @unchecked Sendable {
     }
 
     public func backupURL(for slotID: String) -> URL {
-        backupsDirectory.appendingPathComponent("\(slotID).mov")
+        // 防禦性取 lastPathComponent，避免即使外部直接呼叫時發生路徑穿越
+        let safeID = URL(fileURLWithPath: slotID).lastPathComponent
+        return backupsDirectory.appendingPathComponent("\(safeID).mov")
     }
 
     public func hasBackup(for slotID: String) -> Bool {

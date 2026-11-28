@@ -167,37 +167,66 @@ runTest("BackupStore & SlotManager: backup, double overwrite, restore, cloud res
         target: SlotInstallTarget(videosDirectory: videosDir, requiresPrivilegeFallback: false, isModernMacOS: true)
     )
 
+    let slot1 = "11111111-2222-3333-4444-555555555555"
+    let cloudSlot = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
     let official = Data("OFFICIAL".utf8)
     let c1 = Data("CUSTOM1".utf8)
     let c2 = Data("CUSTOM2".utf8)
-    try official.write(to: manager.videoURL(for: "S1"))
+    try official.write(to: manager.videoURL(for: slot1))
     let src1 = root.appendingPathComponent("c1.mov")
     let src2 = root.appendingPathComponent("c2.mov")
     try c1.write(to: src1)
     try c2.write(to: src2)
 
-    try manager.installPreparedMOV(movURL: src1, sourceFileName: "c1.mp4", into: "S1", remoteSourceURL: "https://example.com/official.mov", width: 3840, height: 2160, fps: 30, fileSize: 7, restartServices: false)
-    assertEqual(try Data(contentsOf: manager.videoURL(for: "S1")), c1, "first replace")
-    assertEqual(try Data(contentsOf: store.backupURL(for: "S1")), official, "backup saved")
+    try manager.installPreparedMOV(movURL: src1, sourceFileName: "c1.mp4", into: slot1, remoteSourceURL: "https://example.com/official.mov", width: 3840, height: 2160, fps: 30, fileSize: 7, restartServices: false)
+    assertEqual(try Data(contentsOf: manager.videoURL(for: slot1)), c1, "first replace")
+    assertEqual(try Data(contentsOf: store.backupURL(for: slot1)), official, "backup saved")
     // 確認 SourceURL xattr 已正確寫入，防止 macOS 自動重抓覆蓋
-    let xattrLen = getxattr(manager.videoURL(for: "S1").path, "SourceURL", nil, 0, 0, 0)
+    let xattrLen = getxattr(manager.videoURL(for: slot1).path, "SourceURL", nil, 0, 0, 0)
     assertTrue(xattrLen > 0, "SourceURL xattr written")
     if xattrLen > 0 {
         var buf = Data(count: xattrLen)
-        _ = buf.withUnsafeMutableBytes { getxattr(manager.videoURL(for: "S1").path, "SourceURL", $0.baseAddress, xattrLen, 0, 0) }
+        _ = buf.withUnsafeMutableBytes { getxattr(manager.videoURL(for: slot1).path, "SourceURL", $0.baseAddress, xattrLen, 0, 0) }
         assertEqual(String(data: buf, encoding: .utf8), "https://example.com/official.mov", "SourceURL matches")
     }
 
-    try manager.installPreparedMOV(movURL: src2, sourceFileName: "c2.mp4", into: "S1", width: 3840, height: 2160, fps: 60, fileSize: 7, restartServices: false)
-    assertEqual(try Data(contentsOf: store.backupURL(for: "S1")), official, "backup not overwritten")
+    try manager.installPreparedMOV(movURL: src2, sourceFileName: "c2.mp4", into: slot1, width: 3840, height: 2160, fps: 60, fileSize: 7, restartServices: false)
+    assertEqual(try Data(contentsOf: store.backupURL(for: slot1)), official, "backup not overwritten")
 
-    try manager.restoreSlot("S1", restartServices: false)
-    assertEqual(try Data(contentsOf: manager.videoURL(for: "S1")), official, "restored official")
-    assertTrue(store.loadRecords()["S1"] == nil, "record removed")
+    try manager.restoreSlot(slot1, restartServices: false)
+    assertEqual(try Data(contentsOf: manager.videoURL(for: slot1)), official, "restored official")
+    assertTrue(store.loadRecords()[slot1] == nil, "record removed")
 
-    try manager.installPreparedMOV(movURL: src1, sourceFileName: "cloud.mp4", into: "CLOUD", width: 1920, height: 1080, fps: 60, fileSize: 7, restartServices: false)
-    try manager.restoreSlot("CLOUD", restartServices: false)
-    assertTrue(!FileManager.default.fileExists(atPath: manager.videoURL(for: "CLOUD").path), "cloud custom removed")
+    try manager.installPreparedMOV(movURL: src1, sourceFileName: "cloud.mp4", into: cloudSlot, width: 1920, height: 1080, fps: 60, fileSize: 7, restartServices: false)
+    try manager.restoreSlot(cloudSlot, restartServices: false)
+    assertTrue(!FileManager.default.fileExists(atPath: manager.videoURL(for: cloudSlot).path), "cloud custom removed")
+}
+
+runTest("SlotManager security: reject path traversal & non-UUID slot IDs") {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("sl-sec-\(UUID().uuidString)")
+    let videosDir = root.appendingPathComponent("videos", isDirectory: true)
+    let storeDir = root.appendingPathComponent("store", isDirectory: true)
+    try FileManager.default.createDirectory(at: videosDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let victim = root.appendingPathComponent("myvideo.mov")
+    try Data("DO-NOT-DELETE".utf8).write(to: victim)
+
+    let manager = SlotManager(
+        backupStore: BackupStore(baseDirectory: storeDir),
+        target: SlotInstallTarget(videosDirectory: videosDir, requiresPrivilegeFallback: false, isModernMacOS: true)
+    )
+
+    for bad in ["../myvideo", "../../../../Desktop/myvideo", "4207734D-74FE-4F92-B5E1-6EC8DEE24A15/../../myvideo", "not-a-uuid", ""] {
+        var threw = false
+        do {
+            try manager.restoreSlot(bad, restartServices: false)
+        } catch SkyLoopError.invalidSlotID {
+            threw = true
+        }
+        assertTrue(threw, "should reject bad slotID: \(bad)")
+    }
+    assertTrue(FileManager.default.fileExists(atPath: victim.path), "victim file outside videosDir must remain untouched")
 }
 
 print("Summary: \(passed) passed, \(failed) failed")

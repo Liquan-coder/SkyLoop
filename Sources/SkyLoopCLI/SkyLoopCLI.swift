@@ -201,10 +201,11 @@ struct SkyLoopCLI {
                 restart = false
             }
         }
-        guard let targetSlot = slotID else {
+        guard let rawSlot = slotID else {
             fputs("Missing required option: --slot <UUID>\n", stderr)
             exit(1)
         }
+        let targetSlot = try SlotManager.validateSlotID(rawSlot)
 
         let inputURL = URL(fileURLWithPath: inputPath)
         let options = parseEncodeOptions(args)
@@ -226,10 +227,11 @@ struct SkyLoopCLI {
     }
 
     static func runRestore(_ args: [String]) throws {
-        guard let slotID = args.first, !slotID.hasPrefix("-") else {
+        guard let rawSlotID = args.first, !rawSlotID.hasPrefix("-") else {
             fputs("Usage: skyloop restore <UUID> [--no-restart]\n", stderr)
             exit(1)
         }
+        let slotID = try SlotManager.validateSlotID(rawSlotID)
         let restart = !args.contains("--no-restart")
         let manager = SlotManager()
         try manager.restoreSlot(slotID, restartServices: restart)

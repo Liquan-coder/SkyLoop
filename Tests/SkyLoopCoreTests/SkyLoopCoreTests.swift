@@ -212,7 +212,7 @@ struct SkyLoopCoreTests {
         let target = SlotInstallTarget(videosDirectory: videosDir, requiresPrivilegeFallback: false, isModernMacOS: true)
         let manager = SlotManager(backupStore: store, target: target)
 
-        let slotID = "TEST-SLOT-1"
+        let slotID = "11111111-2222-3333-4444-555555555555"
         let officialData = Data("OFFICIAL-APPLE-AERIAL".utf8)
         let customData1 = Data("CUSTOM-VIDEO-1".utf8)
         let customData2 = Data("CUSTOM-VIDEO-2".utf8)
@@ -262,7 +262,7 @@ struct SkyLoopCoreTests {
         #expect(!store.hasBackup(for: slotID))
 
         // 原本未下載的雲端位置：替換後還原應刪除自訂檔
-        let cloudSlotID = "TEST-CLOUD-SLOT"
+        let cloudSlotID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
         try manager.installPreparedMOV(
             movURL: src1,
             sourceFileName: "cloud-custom.mp4",
@@ -279,5 +279,40 @@ struct SkyLoopCoreTests {
         try manager.restoreSlot(cloudSlotID, restartServices: false)
         #expect(!FileManager.default.fileExists(atPath: manager.videoURL(for: cloudSlotID).path))
         #expect(store.loadRecords()[cloudSlotID] == nil)
+    }
+
+    @Test("SlotManager rejects path traversal and non-UUID slot IDs")
+    func slotManagerRejectsPathTraversal() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("skyloop-sec-\(UUID().uuidString)")
+        let videosDir = root.appendingPathComponent("videos", isDirectory: true)
+        let storeDir = root.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: videosDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let victim = root.appendingPathComponent("myvideo.mov")
+        try Data("DO-NOT-DELETE".utf8).write(to: victim)
+
+        let manager = SlotManager(
+            backupStore: BackupStore(baseDirectory: storeDir),
+            target: SlotInstallTarget(videosDirectory: videosDir, requiresPrivilegeFallback: false, isModernMacOS: true)
+        )
+
+        let badIDs = [
+            "../myvideo",
+            "../../../../Desktop/myvideo",
+            "4207734D-74FE-4F92-B5E1-6EC8DEE24A15/../../myvideo",
+            "not-a-uuid",
+            ""
+        ]
+        for bad in badIDs {
+            #expect(throws: SkyLoopError.self) {
+                _ = try SlotManager.validateSlotID(bad)
+            }
+            #expect(throws: SkyLoopError.self) {
+                try manager.restoreSlot(bad, restartServices: false)
+            }
+        }
+        // 確認目標目錄外的檔案完好無損
+        #expect(FileManager.default.fileExists(atPath: victim.path))
     }
 }

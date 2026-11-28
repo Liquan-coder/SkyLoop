@@ -264,6 +264,7 @@ public enum SkyLoopError: LocalizedError {
     case cancelled
     case catalogNotFound
     case slotNotFound(String)
+    case invalidSlotID(String)
     case privilegedOperationFailed(String)
     case fileIOFailed(String)
 
@@ -293,6 +294,8 @@ public enum SkyLoopError: LocalizedError {
             return "找不到 macOS 內建空拍清單（Aerial manifest not found）"
         case .slotNotFound(let id):
             return "找不到空拍位置：\(id)"
+        case .invalidSlotID(let id):
+            return "無效的空拍位置 ID（必須為標準 UUID 格式）：\(id)"
         case .privilegedOperationFailed(let msg):
             return "管理員權限操作失敗：\(msg)"
         case .fileIOFailed(let msg):

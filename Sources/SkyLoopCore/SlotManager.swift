@@ -53,11 +53,37 @@ public final class SlotManager: @unchecked Sendable {
         self.target = target ?? Self.defaultInstallTarget()
     }
 
+    /// 嚴格驗證 slotID 必須為標準 UUID 格式（防止 ../ 路徑穿越攻擊）
+    @discardableResult
+    public static func validateSlotID(_ slotID: String) throws -> String {
+        let trimmed = slotID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == slotID,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              let parsed = UUID(uuidString: trimmed),
+              parsed.uuidString.caseInsensitiveCompare(trimmed) == .orderedSame else {
+            throw SkyLoopError.invalidSlotID(slotID)
+        }
+        return parsed.uuidString
+    }
+
     public func videoURL(for slotID: String) -> URL {
         target.videosDirectory.appendingPathComponent("\(slotID).mov")
     }
 
-    /// 完整流程：原生編碼 -> 驗證 tscl/tsas/csgm -> 備份原檔 -> 寫入並補上 SourceURL 防覆蓋 -> 重啟桌布服務
+    /// 驗證 slotID 並確認最終路徑嚴格位於目標影片目錄內
+    public func validatedVideoURL(for slotID: String) throws -> URL {
+        let canonicalID = try Self.validateSlotID(slotID)
+        let candidate = target.videosDirectory.appendingPathComponent("\(canonicalID).mov").standardizedFileURL
+        let expectedParent = target.videosDirectory.standardizedFileURL
+        guard candidate.deletingLastPathComponent() == expectedParent else {
+            throw SkyLoopError.invalidSlotID(slotID)
+        }
+        return candidate
+    }
+
+    /// 完整流程：驗證 slotID -> 原生編碼 -> 驗證 tscl/tsas/csgm -> 備份原檔 -> 寫入並補上 SourceURL 防覆蓋 -> 重啟桌布服務
     public func convertAndInstall(
         sourceURL: URL,
         into slotID: String,
@@ -66,6 +92,7 @@ public final class SlotManager: @unchecked Sendable {
         restartServices: Bool = true,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> EncodeResult {
+        let canonicalID = try Self.validateSlotID(slotID)
         let tempDir = FileManager.default.temporaryDirectory
         let tempOutput = tempDir.appendingPathComponent("skyloop-\(UUID().uuidString).mov")
         defer { try? FileManager.default.removeItem(at: tempOutput) }
@@ -80,7 +107,7 @@ public final class SlotManager: @unchecked Sendable {
         try installPreparedMOV(
             movURL: tempOutput,
             sourceFileName: sourceURL.lastPathComponent,
-            into: slotID,
+            into: canonicalID,
             remoteSourceURL: remoteSourceURL,
             width: result.width,
             height: result.height,
@@ -104,10 +131,11 @@ public final class SlotManager: @unchecked Sendable {
         fileSize: Int64,
         restartServices: Bool = true
     ) throws {
-        let destination = videoURL(for: slotID)
+        let canonicalID = try Self.validateSlotID(slotID)
+        let destination = try validatedVideoURL(for: canonicalID)
         let existingETag = readXattr("LastETag", at: destination)
-        let resolvedSourceURL = remoteSourceURL ?? readXattrString("SourceURL", at: destination) ?? AerialCatalog.remoteURL(for: slotID)
-        let hadBackup = try backupStore.backupOriginalIfNeeded(slotID: slotID, currentVideoURL: destination)
+        let resolvedSourceURL = remoteSourceURL ?? readXattrString("SourceURL", at: destination) ?? AerialCatalog.remoteURL(for: canonicalID)
+        let hadBackup = try backupStore.backupOriginalIfNeeded(slotID: canonicalID, currentVideoURL: destination)
 
         try copyFileEnsuringPermissions(
             from: movURL,
@@ -117,7 +145,7 @@ public final class SlotManager: @unchecked Sendable {
         )
 
         let record = CustomSlotRecord(
-            slotID: slotID,
+            slotID: canonicalID,
             sourceFileName: sourceFileName,
             installedAt: Date(),
             hadOriginalBackup: hadBackup,
@@ -135,11 +163,12 @@ public final class SlotManager: @unchecked Sendable {
 
     /// 還原指定位置（有備份則還原原檔，若原本未下載則移除自訂檔讓系統重抓官方版）
     public func restoreSlot(_ slotID: String, restartServices: Bool = true) throws {
-        let destination = videoURL(for: slotID)
-        let backup = backupStore.backupURL(for: slotID)
+        let canonicalID = try Self.validateSlotID(slotID)
+        let destination = try validatedVideoURL(for: canonicalID)
+        let backup = backupStore.backupURL(for: canonicalID)
 
         if FileManager.default.fileExists(atPath: backup.path) {
-            let backupSourceURL = readXattrString("SourceURL", at: backup) ?? AerialCatalog.remoteURL(for: slotID)
+            let backupSourceURL = readXattrString("SourceURL", at: backup) ?? AerialCatalog.remoteURL(for: canonicalID)
             let backupETag = readXattr("LastETag", at: backup)
             try copyFileEnsuringPermissions(
                 from: backup,
@@ -147,10 +176,10 @@ public final class SlotManager: @unchecked Sendable {
                 sourceURLAttr: backupSourceURL,
                 lastETagAttr: backupETag
             )
-            try backupStore.removeRecord(for: slotID, deleteBackup: true)
+            try backupStore.removeRecord(for: canonicalID, deleteBackup: true)
         } else {
             try removeFileIfPresent(at: destination)
-            try backupStore.removeRecord(for: slotID, deleteBackup: true)
+            try backupStore.removeRecord(for: canonicalID, deleteBackup: true)
         }
 
         if restartServices {
