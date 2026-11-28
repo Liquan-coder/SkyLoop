@@ -93,22 +93,41 @@ public enum MOVAtomInspector {
             if type == "stsd", payloadLen >= 16 {
                 try handle.seek(toOffset: payloadStart)
                 if let buf = try handle.read(upToCount: 16), buf.count == 16 {
-                    // FullBox header (4 bytes) + entry_count (4 bytes) + entry_size (4 bytes) + codec_fourcc (4 bytes)
+                    // FullBox (4) + entry_count (4) + entry_size (4) + codec_fourcc (4)
+                    let entryCount = readUInt32BE(buf, at: 4)
+                    let entrySize = readUInt32BE(buf, at: 8)
                     let codec = readFourCC(buf, at: 12)
-                    if videoCodec == nil || codec == "hvc1" {
+                    if entryCount >= 1, entrySize >= 16, (videoCodec == nil || codec == "hvc1") {
                         videoCodec = codec
                     }
                 }
-            } else if type == "sgpd", payloadLen >= 8 {
+            } else if type == "sgpd", payloadLen >= 12 {
+                try handle.seek(toOffset: payloadStart)
+                let readLen = Int(min(16, payloadLen))
+                if let buf = try handle.read(upToCount: readLen), buf.count == readLen {
+                    let version = buf[0]
+                    let grouping = readFourCC(buf, at: 4)
+                    let entryCount: UInt32
+                    if version == 0 {
+                        entryCount = readUInt32BE(buf, at: 8)
+                    } else if buf.count >= 16 {
+                        entryCount = readUInt32BE(buf, at: 12)
+                    } else {
+                        entryCount = 0
+                    }
+                    if entryCount >= 1 {
+                        if grouping == "tscl" { hasTSCL = true }
+                        if grouping == "tsas" { hasTSAS = true }
+                    }
+                }
+            } else if type == "csgm", payloadLen >= 16 {
                 try handle.seek(toOffset: payloadStart)
                 if let buf = try handle.read(upToCount: 8), buf.count == 8 {
-                    // FullBox header (4 bytes) + grouping_type (4 bytes)
                     let grouping = readFourCC(buf, at: 4)
-                    if grouping == "tscl" { hasTSCL = true }
-                    if grouping == "tsas" { hasTSAS = true }
+                    if grouping == "tscl" || grouping == "tsas" {
+                        hasCSGM = true
+                    }
                 }
-            } else if type == "csgm" {
-                hasCSGM = true
             } else if containerTypes.contains(type) {
                 try walkFile(
                     handle: handle,
@@ -155,16 +174,34 @@ public enum MOVAtomInspector {
             let payloadLen = boxSize - headerLen
 
             if type == "stsd", payloadLen >= 16 {
-                let codec = readFourCC(data, at: Int(payloadStart) + 12)
-                if videoCodec == nil || codec == "hvc1" {
+                let pOff = Int(payloadStart)
+                let entryCount = readUInt32BE(data, at: pOff + 4)
+                let entrySize = readUInt32BE(data, at: pOff + 8)
+                let codec = readFourCC(data, at: pOff + 12)
+                if entryCount >= 1, entrySize >= 16, (videoCodec == nil || codec == "hvc1") {
                     videoCodec = codec
                 }
-            } else if type == "sgpd", payloadLen >= 8 {
+            } else if type == "sgpd", payloadLen >= 12 {
+                let pOff = Int(payloadStart)
+                let version = data[data.startIndex + pOff]
+                let grouping = readFourCC(data, at: pOff + 4)
+                let entryCount: UInt32
+                if version == 0 {
+                    entryCount = readUInt32BE(data, at: pOff + 8)
+                } else if payloadLen >= 16 {
+                    entryCount = readUInt32BE(data, at: pOff + 12)
+                } else {
+                    entryCount = 0
+                }
+                if entryCount >= 1 {
+                    if grouping == "tscl" { hasTSCL = true }
+                    if grouping == "tsas" { hasTSAS = true }
+                }
+            } else if type == "csgm", payloadLen >= 16 {
                 let grouping = readFourCC(data, at: Int(payloadStart) + 4)
-                if grouping == "tscl" { hasTSCL = true }
-                if grouping == "tsas" { hasTSAS = true }
-            } else if type == "csgm" {
-                hasCSGM = true
+                if grouping == "tscl" || grouping == "tsas" {
+                    hasCSGM = true
+                }
             } else if containerTypes.contains(type) {
                 walkData(
                     data: data,

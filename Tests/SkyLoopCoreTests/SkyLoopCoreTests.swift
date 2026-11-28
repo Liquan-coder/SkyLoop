@@ -1,3 +1,7 @@
+import AVFoundation
+import CoreGraphics
+import CoreMedia
+import CoreVideo
 import Foundation
 import Testing
 @testable import SkyLoopCore
@@ -15,8 +19,10 @@ struct SkyLoopCoreTests {
         return data
     }
 
-    private func makeSTSD(codec: String) -> Data {
-        var payload = Data(count: 8)
+    private func makeSTSD(codec: String, entryCount: UInt32 = 1) -> Data {
+        var payload = Data(count: 4) // FullBox version/flags
+        var countBE = entryCount.bigEndian
+        payload.append(Data(bytes: &countBE, count: 4))
         var entrySize = UInt32(16).bigEndian
         payload.append(Data(bytes: &entrySize, count: 4))
         payload.append(codec.data(using: .isoLatin1)!)
@@ -24,11 +30,24 @@ struct SkyLoopCoreTests {
         return makeBox("stsd", payload: payload)
     }
 
-    private func makeSGPD(grouping: String) -> Data {
+    private func makeSGPD(grouping: String, version: UInt8 = 1, entryCount: UInt32 = 1) -> Data {
+        var payload = Data([version, 0, 0, 0])
+        payload.append(grouping.data(using: .isoLatin1)!)
+        if version >= 1 {
+            var defaultLen = UInt32(20).bigEndian
+            payload.append(Data(bytes: &defaultLen, count: 4))
+        }
+        var countBE = entryCount.bigEndian
+        payload.append(Data(bytes: &countBE, count: 4))
+        payload.append(Data(count: 4))
+        return makeBox("sgpd", payload: payload)
+    }
+
+    private func makeCSGM(grouping: String) -> Data {
         var payload = Data(count: 4)
         payload.append(grouping.data(using: .isoLatin1)!)
-        payload.append(Data(count: 8))
-        return makeBox("sgpd", payload: payload)
+        payload.append(Data(count: 16))
+        return makeBox("csgm", payload: payload)
     }
 
     private func wrapInMOV(stblChildren: [Data], includeMdat: Bool = true) -> Data {
@@ -48,15 +67,66 @@ struct SkyLoopCoreTests {
         return file
     }
 
+    /// 現場用 AVAssetWriter 畫出一支極小測試短片（無須任何外部影片素材）
+    private func createSyntheticMOV(
+        at url: URL,
+        width: Int = 320,
+        height: Int = 180,
+        frameCount: Int = 20,
+        transform: CGAffineTransform = .identity
+    ) throws {
+        try? FileManager.default.removeItem(at: url)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.transform = transform
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attrs)
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        for i in 0..<frameCount {
+            while !input.isReadyForMoreMediaData { usleep(1_000) }
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+            guard let pixelBuffer = pb else { continue }
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                memset(base, Int32((i * 11) % 255), bytesPerRow * height)
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+            let pts = CMTime(value: CMTimeValue(i), timescale: 30)
+            adaptor.append(pixelBuffer, withPresentationTime: pts)
+        }
+
+        input.markAsFinished()
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting { sem.signal() }
+        sem.wait()
+        guard writer.status == .completed else {
+            throw writer.error ?? SkyLoopError.writerFinishFailed("Synthetic MOV failed")
+        }
+    }
+
     // MARK: - MOVAtomInspector Tests
 
     @Test("Valid HEVC MOV with tscl/tsas/csgm passes lock-screen check")
     func inspectValidTemporalLayerMOV() throws {
         let mov = wrapInMOV(stblChildren: [
             makeSTSD(codec: "hvc1"),
-            makeSGPD(grouping: "tscl"),
-            makeSGPD(grouping: "tsas"),
-            makeBox("csgm", payload: Data(count: 16))
+            makeSGPD(grouping: "tscl", entryCount: 2),
+            makeSGPD(grouping: "tsas", entryCount: 1),
+            makeCSGM(grouping: "tscl")
         ])
 
         let report = MOVAtomInspector.inspect(data: mov)
@@ -67,12 +137,27 @@ struct SkyLoopCoreTests {
         #expect(report.isLockScreenSafe)
         #expect(report.missingAtoms.isEmpty)
 
-        // 驗證 FileHandle 串流版本
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("test-valid-\(UUID().uuidString).mov")
         defer { try? FileManager.default.removeItem(at: tmp) }
         try mov.write(to: tmp)
         let fileReport = try MOVAtomInspector.inspect(url: tmp)
         #expect(fileReport == report)
+    }
+
+    @Test("Empty sgpd entries or non-temporal csgm fails structural check")
+    func inspectEmptySGPDAndWrongCSGMFails() {
+        let mov = wrapInMOV(stblChildren: [
+            makeSTSD(codec: "hvc1"),
+            makeSGPD(grouping: "tscl", entryCount: 0),
+            makeSGPD(grouping: "tsas", entryCount: 0),
+            makeCSGM(grouping: "sync")
+        ])
+
+        let report = MOVAtomInspector.inspect(data: mov)
+        #expect(!report.hasTSCL)
+        #expect(!report.hasTSAS)
+        #expect(!report.hasCSGM)
+        #expect(!report.isLockScreenSafe)
     }
 
     @Test("Standard ffmpeg MOV missing temporal layers fails check")
@@ -97,7 +182,7 @@ struct SkyLoopCoreTests {
             makeSTSD(codec: "avc1"),
             makeSGPD(grouping: "tscl"),
             makeSGPD(grouping: "tsas"),
-            makeBox("csgm", payload: Data(count: 8))
+            makeCSGM(grouping: "tscl")
         ])
 
         let report = MOVAtomInspector.inspect(data: mov)
@@ -106,7 +191,7 @@ struct SkyLoopCoreTests {
         #expect(report.missingAtoms == ["hvc1"])
     }
 
-    // MARK: - AerialEncoder Sizing Tests
+    // MARK: - AerialEncoder Tests (Sizing, Orientation, Real Encode & Cancellation)
 
     @Test("Target resolution preserves aspect ratio and even pixel dimensions")
     func computeTargetSizePreservesAspectAndEvenDimensions() {
@@ -121,6 +206,70 @@ struct SkyLoopCoreTests {
         let (w3, h3) = AerialEncoder.computeTargetSize(sourceWidth: 1921, sourceHeight: 1081, maxWidth: nil)
         #expect(w3 % 2 == 0)
         #expect(h3 % 2 == 0)
+    }
+
+    @Test("Real HEVC encoding preserves 90-degree orientation and temporal atoms")
+    func encodePreservesOrientationAndTemporalLayers() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("skyloop-enc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let inputURL = root.appendingPathComponent("portrait-input.mov")
+        let outputURL = root.appendingPathComponent("portrait-output.mov")
+        let rotate90 = CGAffineTransform(rotationAngle: .pi / 2)
+        try createSyntheticMOV(at: inputURL, width: 320, height: 180, frameCount: 24, transform: rotate90)
+
+        do {
+            let result = try await AerialEncoder.encode(
+                inputURL: inputURL,
+                outputURL: outputURL,
+                options: EncodeOptions(bitrateMbps: 4)
+            )
+            #expect(result.atomReport.isLockScreenSafe)
+            #expect(result.width == 180)
+            #expect(result.height == 320)
+
+            let outAsset = AVURLAsset(url: outputURL)
+            let outTrack = try await outAsset.loadTracks(withMediaType: .video).first
+            let outTransform = try await outTrack?.load(.preferredTransform)
+            #expect(outTransform != nil)
+            if let t = outTransform {
+                #expect(abs(t.b - rotate90.b) < 0.01)
+                #expect(abs(t.c - rotate90.c) < 0.01)
+            }
+        } catch SkyLoopError.encoderCreateFailed {
+            // 無硬體 HEVC 編碼器的虛擬 CI 環境跳過
+            return
+        }
+    }
+
+    @Test("Cancelling outer Task propagates to AerialEncoder and cleans up output")
+    func cancelEncodingPropagatesAndCleansUp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("skyloop-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let inputURL = root.appendingPathComponent("cancel-input.mov")
+        let outputURL = root.appendingPathComponent("cancel-output.mov")
+        try createSyntheticMOV(at: inputURL, width: 320, height: 180, frameCount: 30)
+
+        let task = Task {
+            try await AerialEncoder.encode(inputURL: inputURL, outputURL: outputURL)
+        }
+        task.cancel()
+
+        var wasCancelled = false
+        do {
+            _ = try await task.value
+        } catch is CancellationError {
+            wasCancelled = true
+        } catch SkyLoopError.cancelled {
+            wasCancelled = true
+        } catch SkyLoopError.encoderCreateFailed {
+            return
+        }
+        #expect(wasCancelled)
+        #expect(!FileManager.default.fileExists(atPath: outputURL.path))
     }
 
     // MARK: - AerialCatalog Tests
@@ -229,6 +378,7 @@ struct SkyLoopCoreTests {
             movURL: src1,
             sourceFileName: "custom1.mp4",
             into: slotID,
+            remoteSourceURL: "https://example.com/official.mov",
             width: 3840,
             height: 2160,
             fps: 30,
@@ -240,7 +390,6 @@ struct SkyLoopCoreTests {
         #expect(try Data(contentsOf: store.backupURL(for: slotID)) == officialData)
         #expect(store.loadRecords()[slotID]?.sourceFileName == "custom1.mp4")
 
-        // 第二次替換不覆蓋原本官方備份
         try manager.installPreparedMOV(
             movURL: src2,
             sourceFileName: "custom2.mp4",
@@ -255,13 +404,11 @@ struct SkyLoopCoreTests {
         #expect(try Data(contentsOf: store.backupURL(for: slotID)) == officialData)
         #expect(store.loadRecords()[slotID]?.sourceFileName == "custom2.mp4")
 
-        // 還原恢復官方原檔
         try manager.restoreSlot(slotID, restartServices: false)
         #expect(try Data(contentsOf: slotURL) == officialData)
         #expect(store.loadRecords()[slotID] == nil)
         #expect(!store.hasBackup(for: slotID))
 
-        // 原本未下載的雲端位置：替換後還原應刪除自訂檔
         let cloudSlotID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
         try manager.installPreparedMOV(
             movURL: src1,
@@ -312,7 +459,6 @@ struct SkyLoopCoreTests {
                 try manager.restoreSlot(bad, restartServices: false)
             }
         }
-        // 確認目標目錄外的檔案完好無損
         #expect(FileManager.default.fileExists(atPath: victim.path))
     }
 }

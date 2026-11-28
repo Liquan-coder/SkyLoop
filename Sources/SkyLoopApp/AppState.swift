@@ -169,10 +169,11 @@ final class AppState: ObservableObject {
                     options: options,
                     restartServices: true
                 ) { [weak self] p in
-                    Task { @MainActor in
+                    Task { @MainActor [weak self] in
                         self?.progress = p
                     }
                 }
+                self.activeTask = nil
                 self.isProcessing = false
                 self.progress = 1.0
                 self.reloadCatalog()
@@ -221,10 +222,11 @@ final class AppState: ObservableObject {
                     outputURL: outputURL,
                     options: options
                 ) { [weak self] p in
-                    Task { @MainActor in
+                    Task { @MainActor [weak self] in
                         self?.progress = p
                     }
                 }
+                self.activeTask = nil
                 self.isProcessing = false
                 self.progress = 1.0
                 let sizeText = ByteCountFormatter.string(fromByteCount: result.outputSize, countStyle: .file)

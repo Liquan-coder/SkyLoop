@@ -3,20 +3,35 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import VideoToolbox
+import os
 
 /// 使用 macOS 原生 AVFoundation + VideoToolbox 轉檔為鎖定畫面相容之 HEVC Main 10 (.mov)
 /// 關鍵：開啟 kVTCompressionPropertyKey_BaseLayerFrameRate，讓 MOV 寫入 tscl / tsas / csgm 時間分層原子
 public enum AerialEncoder {
+    private final class CancellationFlag: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: false)
+
+        var isCancelled: Bool {
+            state.withLock { $0 }
+        }
+
+        func cancel() {
+            state.withLock { $0 = true }
+        }
+    }
+
     private final class EncodeContext: @unchecked Sendable {
         let writer: AVAssetWriter
         let writerInput: AVAssetWriterInput
+        let cancelFlag: CancellationFlag
         var startedSession = false
         var encodedCount = 0
         var errorMessage: String?
 
-        init(writer: AVAssetWriter, writerInput: AVAssetWriterInput) {
+        init(writer: AVAssetWriter, writerInput: AVAssetWriterInput, cancelFlag: CancellationFlag) {
             self.writer = writer
             self.writerInput = writerInput
+            self.cancelFlag = cancelFlag
         }
     }
 
@@ -26,6 +41,8 @@ public enum AerialEncoder {
         options: EncodeOptions = EncodeOptions(),
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> EncodeResult {
+        try Task.checkCancellation()
+
         let asset = AVURLAsset(url: inputURL)
         let tracks = try await asset.loadTracks(withMediaType: .video)
         guard let track = tracks.first else {
@@ -33,6 +50,7 @@ public enum AerialEncoder {
         }
 
         let naturalSize = try await track.load(.naturalSize)
+        let preferredTransform = try await track.load(.preferredTransform)
         let sourceWidth = Int(abs(naturalSize.width).rounded())
         let sourceHeight = Int(abs(naturalSize.height).rounded())
         guard sourceWidth > 0, sourceHeight > 0 else {
@@ -44,14 +62,31 @@ public enum AerialEncoder {
         let totalDuration = CMTimeGetSeconds(try await asset.load(.duration))
         let targetDuration = options.maxDurationSeconds.map { min($0, totalDuration) } ?? totalDuration
 
-        // 計算目標解析度（維持比例且為偶數，滿足 4:2:0 編碼要求）
-        let (targetWidth, targetHeight) = computeTargetSize(
-            sourceWidth: sourceWidth,
-            sourceHeight: sourceHeight,
-            maxWidth: options.resolutionCap.maxWidth
-        )
+        // 依顯示方向判斷長邊縮放比例，同時保留原始緩衝區方向並把 preferredTransform 寫入輸出軌道
+        let displayedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+        let isRotated90 = abs(abs(displayedRect.width) - abs(naturalSize.height)) < 1.0
+            && abs(abs(displayedRect.height) - abs(naturalSize.width)) < 1.0
 
-        // 計算目標 FPS 與最小影格間隔
+        let (targetWidth, targetHeight): (Int, Int)
+        if isRotated90, let cap = options.resolutionCap.maxWidth {
+            // 直拍影片長邊是 naturalSize.width，短邊是 naturalSize.height；以顯示寬度（naturalHeight）對齊上限
+            let displayW = sourceHeight
+            if displayW > cap {
+                let scale = Double(cap) / Double(displayW)
+                targetWidth = max(2, makeEven(Int((Double(sourceWidth) * scale).rounded())))
+                targetHeight = makeEven(cap)
+            } else {
+                targetWidth = makeEven(sourceWidth)
+                targetHeight = makeEven(sourceHeight)
+            }
+        } else {
+            (targetWidth, targetHeight) = computeTargetSize(
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                maxWidth: options.resolutionCap.maxWidth
+            )
+        }
+
         let targetFPS: Double
         if let cap = options.fpsCap.maxFPS, sourceFPS > cap + 0.5 {
             targetFPS = cap
@@ -59,20 +94,33 @@ public enum AerialEncoder {
             targetFPS = sourceFPS
         }
 
-        return try await Task.detached(priority: .userInitiated) {
-            try performEncode(
-                asset: asset,
-                track: track,
-                outputURL: outputURL,
-                targetWidth: targetWidth,
-                targetHeight: targetHeight,
-                targetFPS: targetFPS,
-                sourceFPS: sourceFPS,
-                targetDuration: targetDuration,
-                options: options,
-                onProgress: onProgress
-            )
-        }.value
+        let cancelFlag = CancellationFlag()
+        if Task.isCancelled {
+            cancelFlag.cancel()
+            throw SkyLoopError.cancelled
+        }
+
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try performEncode(
+                    asset: asset,
+                    track: track,
+                    preferredTransform: preferredTransform,
+                    isRotated90: isRotated90,
+                    outputURL: outputURL,
+                    targetWidth: targetWidth,
+                    targetHeight: targetHeight,
+                    targetFPS: targetFPS,
+                    sourceFPS: sourceFPS,
+                    targetDuration: targetDuration,
+                    options: options,
+                    cancelFlag: cancelFlag,
+                    onProgress: onProgress
+                )
+            }.value
+        } onCancel: {
+            cancelFlag.cancel()
+        }
     }
 
     public static func computeTargetSize(
@@ -96,6 +144,8 @@ public enum AerialEncoder {
     private static func performEncode(
         asset: AVURLAsset,
         track: AVAssetTrack,
+        preferredTransform: CGAffineTransform,
+        isRotated90: Bool,
         outputURL: URL,
         targetWidth: Int,
         targetHeight: Int,
@@ -103,8 +153,13 @@ public enum AerialEncoder {
         sourceFPS: Double,
         targetDuration: Double,
         options: EncodeOptions,
+        cancelFlag: CancellationFlag,
         onProgress: (@Sendable (Double) -> Void)?
     ) throws -> EncodeResult {
+        if cancelFlag.isCancelled {
+            throw SkyLoopError.cancelled
+        }
+
         try? FileManager.default.removeItem(at: outputURL)
         try FileManager.default.createDirectory(
             at: outputURL.deletingLastPathComponent(),
@@ -135,6 +190,8 @@ public enum AerialEncoder {
         let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil)
         writerInput.expectsMediaDataInRealTime = false
         writerInput.mediaTimeScale = 600
+        // 保留來源影片方向矩陣（避免手機直拍影片輸出轉向）
+        writerInput.transform = preferredTransform
         guard writer.canAdd(writerInput) else {
             throw SkyLoopError.writerStartFailed("Cannot add passthrough writer input")
         }
@@ -147,13 +204,14 @@ public enum AerialEncoder {
             throw SkyLoopError.writerStartFailed(writer.error?.localizedDescription ?? "Unknown error")
         }
 
-        let ctx = EncodeContext(writer: writer, writerInput: writerInput)
+        let ctx = EncodeContext(writer: writer, writerInput: writerInput, cancelFlag: cancelFlag)
         let ctxPtr = Unmanaged.passRetained(ctx).toOpaque()
         defer { Unmanaged<EncodeContext>.fromOpaque(ctxPtr).release() }
 
         let callback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
             guard let refcon else { return }
             let context = Unmanaged<EncodeContext>.fromOpaque(refcon).takeUnretainedValue()
+            if context.cancelFlag.isCancelled { return }
             if status != noErr {
                 context.errorMessage = "VTCompressionOutputCallback OSStatus \(status)"
                 return
@@ -164,6 +222,7 @@ public enum AerialEncoder {
                 context.startedSession = true
             }
             while !context.writerInput.isReadyForMoreMediaData {
+                if context.cancelFlag.isCancelled { return }
                 usleep(1_000)
             }
             if !context.writerInput.append(sb) {
@@ -225,19 +284,24 @@ public enum AerialEncoder {
         var lastSubmittedPTS: Double = -1.0
         let fixedFrameDuration = CMTime(seconds: 1.0 / targetFPS, preferredTimescale: 600)
 
+        func abortForCancellation() -> SkyLoopError {
+            reader.cancelReading()
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: outputURL)
+            return .cancelled
+        }
+
         onProgress?(0.0)
         var submitted = 0
 
         while let sampleBuffer = readerOutput.copyNextSampleBuffer() {
-            if Task.isCancelled {
-                reader.cancelReading()
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: outputURL)
-                throw SkyLoopError.cancelled
+            if cancelFlag.isCancelled {
+                throw abortForCancellation()
             }
             if let err = ctx.errorMessage {
                 reader.cancelReading()
                 writer.cancelWriting()
+                try? FileManager.default.removeItem(at: outputURL)
                 throw SkyLoopError.writerFinishFailed(err)
             }
             guard let imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
@@ -269,11 +333,18 @@ public enum AerialEncoder {
             }
         }
 
+        if cancelFlag.isCancelled {
+            throw abortForCancellation()
+        }
+
         if reader.status == .failed {
             throw SkyLoopError.readerStartFailed(reader.error?.localizedDescription ?? "Reader failed")
         }
 
         let completeStatus = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        if cancelFlag.isCancelled {
+            throw abortForCancellation()
+        }
         if completeStatus != noErr {
             throw SkyLoopError.encodeFrameFailed(completeStatus)
         }
@@ -285,10 +356,17 @@ public enum AerialEncoder {
         }
         finishSem.wait()
 
+        if cancelFlag.isCancelled {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw SkyLoopError.cancelled
+        }
+
         if let err = ctx.errorMessage {
+            try? FileManager.default.removeItem(at: outputURL)
             throw SkyLoopError.writerFinishFailed(err)
         }
         guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: outputURL)
             throw SkyLoopError.writerFinishFailed(writer.error?.localizedDescription ?? "Writer did not complete")
         }
 
@@ -302,12 +380,15 @@ public enum AerialEncoder {
         let outSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         onProgress?(1.0)
 
+        let reportedW = isRotated90 ? targetHeight : targetWidth
+        let reportedH = isRotated90 ? targetWidth : targetHeight
+
         return EncodeResult(
             outputURL: outputURL,
             frameCount: ctx.encodedCount,
             outputSize: outSize,
-            width: targetWidth,
-            height: targetHeight,
+            width: reportedW,
+            height: reportedH,
             fps: targetFPS,
             atomReport: report
         )

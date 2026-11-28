@@ -203,12 +203,12 @@ public final class SlotManager: @unchecked Sendable {
                 try fm.copyItem(at: src, to: dst)
                 try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dst.path)
                 clearQuarantine(at: dst)
-                // 寫入官方 SourceURL 延伸屬性，避免 macOS WallpaperAerialsExtension 誤判 URL 變更而自動重抓覆蓋
+                // 寫入官方 SourceURL 延伸屬性並回讀驗證，避免 macOS 誤判 URL 變更而自動重抓覆蓋
                 if let urlStr = sourceURLAttr, let data = urlStr.data(using: .utf8) {
-                    writeXattr("SourceURL", data: data, at: dst)
+                    try writeAndVerifyXattr("SourceURL", data: data, at: dst)
                 }
                 if let etag = lastETagAttr {
-                    writeXattr("LastETag", data: etag, at: dst)
+                    try? writeAndVerifyXattr("LastETag", data: etag, at: dst)
                 }
                 return
             } catch {
@@ -262,9 +262,17 @@ public final class SlotManager: @unchecked Sendable {
         return String(data: data, encoding: .utf8)
     }
 
-    private func writeXattr(_ name: String, data: Data, at url: URL) {
-        _ = data.withUnsafeBytes { ptr in
+    private func writeAndVerifyXattr(_ name: String, data: Data, at url: URL) throws {
+        let rc = data.withUnsafeBytes { ptr in
             setxattr(url.path, name, ptr.baseAddress, data.count, 0, 0)
+        }
+        guard rc == 0 else {
+            let code = errno
+            let msg = String(cString: strerror(code))
+            throw SkyLoopError.fileIOFailed("無法寫入延伸屬性 \(name)（errno \(code): \(msg)）")
+        }
+        guard let verified = readXattr(name, at: url), verified == data else {
+            throw SkyLoopError.fileIOFailed("寫入延伸屬性 \(name) 後驗證不一致")
         }
     }
 
